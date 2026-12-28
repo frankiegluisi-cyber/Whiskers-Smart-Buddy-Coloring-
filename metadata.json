@@ -1,0 +1,6 @@
+{
+  "name": "Whiskers Talk & Trace",
+  "description": "A gentle talking cat buddy and A-Z / shapes tracing playground for toddlers with local Web Audio Echo mode, Gemini voice assistant, and server TTS.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
