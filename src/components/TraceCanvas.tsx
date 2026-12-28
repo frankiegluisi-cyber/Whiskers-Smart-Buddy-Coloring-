@@ -247,30 +247,6 @@ export function TraceCanvas({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const resize = () => {
-      const rect = container.getBoundingClientRect();
-      const width = Math.max(1, Math.floor(rect.width));
-      const height = Math.max(1, Math.floor(rect.height));
-      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-      canvas.width = Math.max(1, Math.round(width * dpr));
-      canvas.height = Math.max(1, Math.round(height * dpr));
-      canvas.style.width = `${width}px`;
-      canvas.style.height = `${height}px`;
-      const size = Math.min(width, height);
-      viewMetricsRef.current = {
-        width,
-        height,
-        size,
-        offsetX: (width - size) / 2,
-        offsetY: (height - size) / 2,
-        dpr,
-      };
-    };
-
-    resize();
-    const ro = new ResizeObserver(resize);
-    ro.observe(container);
-
     let rafId: number | null = null;
     let lastTime = performance.now();
 
@@ -429,11 +405,42 @@ export function TraceCanvas({
           ctx.restore();
         }
       }
+    };
 
+    const resize = () => {
+      const rect = container.getBoundingClientRect();
+      const width = Math.max(1, Math.floor(rect.width));
+      const height = Math.max(1, Math.floor(rect.height));
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      canvas.width = Math.max(1, Math.round(width * dpr));
+      canvas.height = Math.max(1, Math.round(height * dpr));
+      canvas.style.width = `${width}px`;
+      canvas.style.height = `${height}px`;
+      const size = Math.min(width, height);
+      viewMetricsRef.current = {
+        width,
+        height,
+        size,
+        offsetX: (width - size) / 2,
+        offsetY: (height - size) / 2,
+        dpr,
+      };
+      // Synchronously redraw preserved normalized strokes after resize/rotation
+      drawFrame(performance.now());
+    };
+
+    const loop = (now: number) => {
+      drawFrame(now);
       if (!document.hidden) {
-        rafId = requestAnimationFrame(drawFrame);
+        rafId = requestAnimationFrame(loop);
       }
     };
+
+    resize();
+    const ro = new ResizeObserver(resize);
+    ro.observe(container);
+    window.addEventListener('resize', resize);
+    window.addEventListener('orientationchange', resize);
 
     const handleVisibility = () => {
       if (document.hidden && rafId !== null) {
@@ -441,15 +448,17 @@ export function TraceCanvas({
         rafId = null;
       } else if (!document.hidden && rafId === null) {
         lastTime = performance.now();
-        rafId = requestAnimationFrame(drawFrame);
+        rafId = requestAnimationFrame(loop);
       }
     };
 
     document.addEventListener('visibilitychange', handleVisibility);
-    rafId = requestAnimationFrame(drawFrame);
+    rafId = requestAnimationFrame(loop);
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('resize', resize);
+      window.removeEventListener('orientationchange', resize);
       ro.disconnect();
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
@@ -541,18 +550,27 @@ export function TraceCanvas({
   return (
     <div
       ref={containerRef}
-      className="relative flex-1 min-h-0 w-full rounded-[1.5rem] border-4 border-dashed transition-colors duration-300 overflow-hidden"
+      onContextMenu={(e) => e.preventDefault()}
+      className="relative flex-1 min-h-0 w-full rounded-[1.5rem] border-4 border-dashed transition-colors duration-300 overflow-hidden select-none touch-none"
       style={{
         borderColor: `${strokeColor}88`,
         backgroundColor: softBg,
+        touchAction: 'none',
+        WebkitTouchCallout: 'none',
+        WebkitUserSelect: 'none',
       }}
     >
       <canvas
         ref={canvasRef}
         role="img"
         aria-label={`Trace ${item.label}`}
-        style={{ touchAction: 'none' }}
-        className="block h-full w-full cursor-crosshair"
+        onContextMenu={(e) => e.preventDefault()}
+        style={{
+          touchAction: 'none',
+          WebkitTouchCallout: 'none',
+          WebkitUserSelect: 'none',
+        }}
+        className="block h-full w-full cursor-crosshair select-none touch-none"
         onPointerDown={(e) => {
           onInteractRef.current?.();
           if (Date.now() < celebrationLockUntilRef.current) return;

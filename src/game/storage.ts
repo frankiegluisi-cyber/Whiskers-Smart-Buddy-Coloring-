@@ -1,13 +1,13 @@
 import { PALETTE_COLORS } from './palette';
 
-export const SAVE_STORAGE_KEY = 'ev_talk_and_trace_cat_save_v1';
+export const SAVE_STORAGE_KEY = 'whiskers_talk_trace_v1';
+const LEGACY_SAVE_STORAGE_KEY = 'ev_talk_and_trace_cat_save_v1';
 
 export interface WhiskersSaveState {
   version: 1;
   completedLetters: string[];
   completedShapes: string[];
   stars: number;
-  tickets: number;
   echoEnabled: boolean;
   selectedColorId: string;
   soundEnabled: boolean;
@@ -19,7 +19,6 @@ export function createDefaultSaveState(): WhiskersSaveState {
     completedLetters: [],
     completedShapes: [],
     stars: 0,
-    tickets: 0,
     echoEnabled: true,
     selectedColorId: PALETTE_COLORS[0].id,
     soundEnabled: true,
@@ -42,7 +41,9 @@ export function loadSaveState(): WhiskersSaveState {
     return defaults;
   }
   try {
-    const raw = window.localStorage.getItem(SAVE_STORAGE_KEY);
+    const raw =
+      window.localStorage.getItem(SAVE_STORAGE_KEY) ??
+      window.localStorage.getItem(LEGACY_SAVE_STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<WhiskersSaveState> | null;
     if (!parsed || typeof parsed !== 'object') return defaults;
@@ -58,7 +59,6 @@ export function loadSaveState(): WhiskersSaveState {
       completedLetters: sanitizeStringArray(parsed.completedLetters),
       completedShapes: sanitizeStringArray(parsed.completedShapes),
       stars: sanitizeNonNegativeInt(parsed.stars, 0),
-      tickets: sanitizeNonNegativeInt(parsed.tickets, 0),
       echoEnabled:
         typeof parsed.echoEnabled === 'boolean'
           ? parsed.echoEnabled
@@ -94,10 +94,4 @@ export function updateSaveState(
   };
   saveState(next);
   return next;
-}
-
-export function resetSaveState(): WhiskersSaveState {
-  const fresh = createDefaultSaveState();
-  saveState(fresh);
-  return fresh;
 }

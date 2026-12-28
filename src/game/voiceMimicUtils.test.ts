@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BRAIN_MAX_HOLD_MS,
+  BRAIN_MIN_HOLD_MS,
   computeAdaptiveThresholds,
   computeRms,
   computeSillyReplayRate,
@@ -8,6 +10,7 @@ import {
   createVoiceCoordinatorState,
   extractTrimmedPcm,
   findSpeechBounds,
+  isBrainShortTap,
   mergePcmChunks,
   normalizeGain,
   resolveMimicPlaybackRate,
@@ -270,4 +273,155 @@ test('Echo vs Hold-to-Talk Brain mutual exclusion', () => {
   });
   assert.equal(res.state.phase, 'idle');
   assert.equal(res.effects.startEcho, false);
+});
+
+test('brain_holding watchdog recovers to echo_listening or idle without hanging in brain_thinking', () => {
+  // With Echo enabled: stuck brain_holding returns to echo_listening and restarts Echo
+  let state = createVoiceCoordinatorState(0, true);
+  state = transitionVoiceCoordinator(state, {
+    type: 'ECHO_START_REQUEST',
+    nowMs: 100,
+  }).state;
+  state = transitionVoiceCoordinator(state, {
+    type: 'BRAIN_HOLD_START',
+    nowMs: 500,
+  }).state;
+  assert.equal(state.phase, 'brain_holding');
+
+  const recoveredEcho = transitionVoiceCoordinator(state, {
+    type: 'WATCHDOG_TICK',
+    nowMs: 500 + VOICE_WATCHDOG_LIMITS_MS.brain_holding + 10,
+  });
+  assert.equal(recoveredEcho.effects.watchdogRecovered, true);
+  assert.equal(recoveredEcho.state.phase, 'echo_listening');
+  assert.equal(recoveredEcho.effects.startEcho, true);
+
+  // With Echo disabled: stuck brain_holding returns cleanly to idle
+  let mutedState = createVoiceCoordinatorState(0, false);
+  mutedState = transitionVoiceCoordinator(mutedState, {
+    type: 'BRAIN_HOLD_START',
+    nowMs: 200,
+  }).state;
+  assert.equal(mutedState.phase, 'brain_holding');
+
+  const recoveredIdle = transitionVoiceCoordinator(mutedState, {
+    type: 'WATCHDOG_TICK',
+    nowMs: 200 + VOICE_WATCHDOG_LIMITS_MS.brain_holding + 10,
+  });
+  assert.equal(recoveredIdle.effects.watchdogRecovered, true);
+  assert.equal(recoveredIdle.state.phase, 'idle');
+  assert.equal(recoveredIdle.effects.startEcho, false);
+});
+
+test('short-tap (< 350ms) Brain guard returns cleanly to echo_listening or idle', () => {
+  assert.equal(BRAIN_MIN_HOLD_MS, 350);
+  assert.equal(BRAIN_MAX_HOLD_MS, 8_000);
+  assert.equal(isBrainShortTap(0), true);
+  assert.equal(isBrainShortTap(349), true);
+  assert.equal(isBrainShortTap(Number.NaN), true);
+  assert.equal(isBrainShortTap(350), false);
+  assert.equal(isBrainShortTap(1000), false);
+
+  // Echo enabled: short tap releases back to echo_listening with startEcho
+  let echoOn = createVoiceCoordinatorState(0, true);
+  echoOn = transitionVoiceCoordinator(echoOn, {
+    type: 'BRAIN_HOLD_START',
+    nowMs: 100,
+  }).state;
+  const releasedEcho = transitionVoiceCoordinator(echoOn, {
+    type: 'BRAIN_HOLD_RELEASE',
+    hasInput: !isBrainShortTap(180),
+    nowMs: 280,
+  });
+  assert.equal(releasedEcho.state.phase, 'echo_listening');
+  assert.equal(releasedEcho.effects.startEcho, true);
+
+  // Echo disabled: short tap releases cleanly to idle without starting Echo
+  let echoOff = createVoiceCoordinatorState(0, false);
+  echoOff = transitionVoiceCoordinator(echoOff, {
+    type: 'BRAIN_HOLD_START',
+    nowMs: 100,
+  }).state;
+  const releasedIdle = transitionVoiceCoordinator(echoOff, {
+    type: 'BRAIN_HOLD_RELEASE',
+    hasInput: !isBrainShortTap(180),
+    nowMs: 280,
+  });
+  assert.equal(releasedIdle.state.phase, 'idle');
+  assert.equal(releasedIdle.effects.startEcho, false);
+});
+
+test('brain_thinking watchdog and BRAIN_ABORT recover cleanly without getting stuck', () => {
+  // Watchdog on brain_thinking with Echo ON -> echo_listening
+  let thinking = createVoiceCoordinatorState(0, true);
+  thinking = transitionVoiceCoordinator(thinking, {
+    type: 'BRAIN_HOLD_START',
+    nowMs: 100,
+  }).state;
+  thinking = transitionVoiceCoordinator(thinking, {
+    type: 'BRAIN_HOLD_RELEASE',
+    hasInput: true,
+    nowMs: 800,
+  }).state;
+  assert.equal(thinking.phase, 'brain_thinking');
+
+  const wdEcho = transitionVoiceCoordinator(thinking, {
+    type: 'WATCHDOG_TICK',
+    nowMs: 800 + VOICE_WATCHDOG_LIMITS_MS.brain_thinking + 10,
+  });
+  assert.equal(wdEcho.effects.watchdogRecovered, true);
+  assert.equal(wdEcho.state.phase, 'echo_listening');
+  assert.equal(wdEcho.effects.startEcho, true);
+
+  // Watchdog on brain_thinking with Echo OFF -> idle
+  let thinkingMuted = createVoiceCoordinatorState(0, false);
+  thinkingMuted = transitionVoiceCoordinator(thinkingMuted, {
+    type: 'BRAIN_HOLD_START',
+    nowMs: 100,
+  }).state;
+  thinkingMuted = transitionVoiceCoordinator(thinkingMuted, {
+    type: 'BRAIN_HOLD_RELEASE',
+    hasInput: true,
+    nowMs: 800,
+  }).state;
+  const wdIdle = transitionVoiceCoordinator(thinkingMuted, {
+    type: 'WATCHDOG_TICK',
+    nowMs: 800 + VOICE_WATCHDOG_LIMITS_MS.brain_thinking + 10,
+  });
+  assert.equal(wdIdle.effects.watchdogRecovered, true);
+  assert.equal(wdIdle.state.phase, 'idle');
+  assert.equal(wdIdle.effects.startEcho, false);
+
+  // BRAIN_ABORT from brain_holding, brain_thinking, and brain_speaking
+  const holdStart = transitionVoiceCoordinator(
+    createVoiceCoordinatorState(0, true),
+    { type: 'BRAIN_HOLD_START', nowMs: 10 }
+  ).state;
+  const abortHold = transitionVoiceCoordinator(holdStart, {
+    type: 'BRAIN_ABORT',
+    nowMs: 50,
+    allowEchoResume: false,
+  });
+  assert.equal(abortHold.state.phase, 'idle');
+  assert.equal(abortHold.effects.startEcho, false);
+
+  const abortThink = transitionVoiceCoordinator(thinking, {
+    type: 'BRAIN_ABORT',
+    nowMs: 900,
+  });
+  assert.equal(abortThink.state.phase, 'echo_listening');
+  assert.equal(abortThink.effects.startEcho, true);
+  assert.equal(abortThink.effects.stopBrainPlayback, false);
+
+  const speaking = transitionVoiceCoordinator(thinking, {
+    type: 'BRAIN_REPLY_READY',
+    nowMs: 1200,
+  }).state;
+  const abortSpeak = transitionVoiceCoordinator(speaking, {
+    type: 'BRAIN_ABORT',
+    nowMs: 1500,
+  });
+  assert.equal(abortSpeak.state.phase, 'echo_listening');
+  assert.equal(abortSpeak.effects.startEcho, true);
+  assert.equal(abortSpeak.effects.stopBrainPlayback, true);
 });

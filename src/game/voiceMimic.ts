@@ -1,4 +1,8 @@
 import {
+  getSharedAudioContext,
+  unlockSharedAudioContext,
+} from './audioContext';
+import {
   computeRms,
   computeSillyReplayRate,
   createAdaptiveVadState,
@@ -84,12 +88,13 @@ export class VoiceMimicEngine {
   private silentGainNode: GainNode | null = null;
 
   private playbackRate: number = VOICE_MIMIC_CONFIG.playbackRate;
-  private maxVolumeCap = 0.85;
+  private readonly maxVolumeCap = 0.85;
 
   private playbackSource: AudioBufferSourceNode | null = null;
   private playbackNodes: AudioNode[] = [];
   private playbackCompressor: DynamicsCompressorNode | null = null;
   private playbackAnalyser: AnalyserNode | null = null;
+  private playbackAmplitudeCb: ((level: number) => void) | null = null;
   private playbackRafId: number | null = null;
   private playbackTimer: number | null = null;
 
@@ -108,30 +113,18 @@ export class VoiceMimicEngine {
   private lastAudioBuffer: AudioBuffer | null = null;
   private lastRecordingExpiresAt = 0;
 
-  public setMaxVolumeCap(cap: number): void {
-    this.maxVolumeCap = Number.isFinite(cap)
-      ? Math.max(0.2, Math.min(1, cap))
-      : 0.85;
-  }
-
   public setPlaybackRate(rate?: number): void {
     this.playbackRate = resolveMimicPlaybackRate(rate);
   }
 
   private ensureContext(): AudioContext | null {
-    if (typeof window === 'undefined') return null;
-    if (!this.ctx) {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext })
-          .webkitAudioContext;
-      if (!AudioCtx) return null;
-      this.ctx = new AudioCtx();
+    const shared = getSharedAudioContext();
+    if (!shared) return null;
+    this.ctx = shared;
+    if (shared.state === 'suspended') {
+      shared.resume().catch(() => {});
     }
-    if (this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
-    }
-    return this.ctx;
+    return shared;
   }
 
   private async ensureWorkletLoaded(ctx: AudioContext): Promise<boolean> {
@@ -164,22 +157,14 @@ export class VoiceMimicEngine {
     );
   }
 
-  public isListeningOrStarting(): boolean {
-    return this.isRecording || this.isStarting;
-  }
-
   public hasLastRecording(): boolean {
     return (
       this.lastAudioBuffer !== null && Date.now() < this.lastRecordingExpiresAt
     );
   }
 
-  public clearLastRecording(): void {
-    this.lastAudioBuffer = null;
-    this.lastRecordingExpiresAt = 0;
-  }
-
   public unlock(): void {
+    void unlockSharedAudioContext();
     this.ensureContext();
   }
 
@@ -319,6 +304,9 @@ export class VoiceMimicEngine {
       }
       this.playbackAnalyser = null;
     }
+    const ampCb = this.playbackAmplitudeCb;
+    this.playbackAmplitudeCb = null;
+    ampCb?.(0);
   }
 
   public cancelAll(): void {
@@ -433,6 +421,17 @@ export class VoiceMimicEngine {
 
       if (ctx.state !== 'running') {
         await ctx.resume().catch(() => {});
+      }
+
+      if (myToken !== this.sessionToken) {
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // Ignore
+          }
+        }
+        return false;
       }
 
       const startedAt = performance.now();
@@ -693,6 +692,7 @@ export class VoiceMimicEngine {
     this.playbackNodes = createdNodes;
     this.playbackAnalyser = analyser;
     this.playbackSource = source;
+    this.playbackAmplitudeCb = callbacks?.onPlaybackAmplitude ?? null;
 
     let finished = false;
     const sampleBuf = new Float32Array(analyser.fftSize);
