@@ -84,7 +84,7 @@ export class VoiceMimicEngine {
   private silentGainNode: GainNode | null = null;
 
   private playbackRate: number = VOICE_MIMIC_CONFIG.playbackRate;
-  private readonly maxVolumeCap = 0.85;
+  private maxVolumeCap = 0.85;
 
   private playbackSource: AudioBufferSourceNode | null = null;
   private playbackNodes: AudioNode[] = [];
@@ -107,6 +107,12 @@ export class VoiceMimicEngine {
   private activeCallbacks: VoiceMimicCallbacks | null = null;
   private lastAudioBuffer: AudioBuffer | null = null;
   private lastRecordingExpiresAt = 0;
+
+  public setMaxVolumeCap(cap: number): void {
+    this.maxVolumeCap = Number.isFinite(cap)
+      ? Math.max(0.2, Math.min(1, cap))
+      : 0.85;
+  }
 
   public setPlaybackRate(rate?: number): void {
     this.playbackRate = resolveMimicPlaybackRate(rate);
@@ -158,10 +164,19 @@ export class VoiceMimicEngine {
     );
   }
 
+  public isListeningOrStarting(): boolean {
+    return this.isRecording || this.isStarting;
+  }
+
   public hasLastRecording(): boolean {
     return (
       this.lastAudioBuffer !== null && Date.now() < this.lastRecordingExpiresAt
     );
+  }
+
+  public clearLastRecording(): void {
+    this.lastAudioBuffer = null;
+    this.lastRecordingExpiresAt = 0;
   }
 
   public unlock(): void {

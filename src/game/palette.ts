@@ -6,6 +6,18 @@ export interface PaletteColor {
   softBg: string;
 }
 
+export interface BrushSizeOption {
+  id: 'small' | 'medium' | 'jumbo';
+  label: string;
+  px: number;
+}
+
+export interface BrushMaterialOption {
+  id: 'crayon' | 'marker' | 'sparkle';
+  label: string;
+  opacity: number;
+}
+
 export const PALETTE_COLORS: PaletteColor[] = [
   {
     id: 'berry',
@@ -63,6 +75,18 @@ export const PALETTE_COLORS: PaletteColor[] = [
     ringHex: '#5C3A2E',
     softBg: '#FDF6F3',
   },
+];
+
+export const BRUSH_SIZES: BrushSizeOption[] = [
+  { id: 'small', label: 'Fine', px: 10 },
+  { id: 'medium', label: 'Bold', px: 18 },
+  { id: 'jumbo', label: 'Jumbo', px: 28 },
+];
+
+export const BRUSH_MATERIALS: BrushMaterialOption[] = [
+  { id: 'crayon', label: 'Crayon', opacity: 0.88 },
+  { id: 'marker', label: 'Marker', opacity: 0.96 },
+  { id: 'sparkle', label: 'Sparkle', opacity: 0.92 },
 ];
 
 export function getPaletteColorById(id?: string): PaletteColor {
