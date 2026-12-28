@@ -7,7 +7,6 @@ export interface WhiskersSaveState {
   completedLetters: string[];
   completedShapes: string[];
   stars: number;
-  tickets: number;
   echoEnabled: boolean;
   selectedColorId: string;
   soundEnabled: boolean;
@@ -19,7 +18,6 @@ export function createDefaultSaveState(): WhiskersSaveState {
     completedLetters: [],
     completedShapes: [],
     stars: 0,
-    tickets: 0,
     echoEnabled: true,
     selectedColorId: PALETTE_COLORS[0].id,
     soundEnabled: true,
@@ -58,7 +56,6 @@ export function loadSaveState(): WhiskersSaveState {
       completedLetters: sanitizeStringArray(parsed.completedLetters),
       completedShapes: sanitizeStringArray(parsed.completedShapes),
       stars: sanitizeNonNegativeInt(parsed.stars, 0),
-      tickets: sanitizeNonNegativeInt(parsed.tickets, 0),
       echoEnabled:
         typeof parsed.echoEnabled === 'boolean'
           ? parsed.echoEnabled
@@ -94,10 +91,4 @@ export function updateSaveState(
   };
   saveState(next);
   return next;
-}
-
-export function resetSaveState(): WhiskersSaveState {
-  const fresh = createDefaultSaveState();
-  saveState(fresh);
-  return fresh;
 }

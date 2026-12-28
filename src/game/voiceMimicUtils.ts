@@ -802,13 +802,20 @@ export function transitionVoiceCoordinator(
       }
 
       if (phase === 'brain_holding') {
+        const shouldResume = echoResumeAfterBrain && echoEnabled;
         return {
           state: {
             ...state,
-            phase: 'brain_thinking',
+            phase: shouldResume ? 'echo_listening' : 'idle',
             phaseEnteredAtMs: event.nowMs,
+            errorCode: null,
           },
-          effects: { ...NO_EFFECTS, watchdogRecovered: true },
+          effects: {
+            stopEcho: false,
+            startEcho: shouldResume,
+            stopBrainPlayback: false,
+            watchdogRecovered: true,
+          },
         };
       }
 

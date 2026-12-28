@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Brain,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Eraser,
   Mic,
   MicOff,
-  Sparkles,
   Star,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { CatBuddy } from './components/CatBuddy';
+import { TraceCanvas } from './components/TraceCanvas';
 import { soundEngine } from './game/audio';
 import {
   askWhiskersBrain,
@@ -18,6 +22,13 @@ import {
 } from './game/brainClient';
 import { getPaletteColorById, PALETTE_COLORS } from './game/palette';
 import { loadSaveState, updateSaveState, type WhiskersSaveState } from './game/storage';
+import {
+  getNextTraceIndex,
+  TRACE_LETTERS,
+  TRACE_SHAPES,
+  type TraceCategory,
+  type TraceItem,
+} from './game/traceShapes';
 import { voiceMimic } from './game/voiceMimic';
 import {
   createVoiceCoordinatorState,
@@ -59,6 +70,10 @@ export default function App() {
   const [speechBubble, setSpeechBubble] = useState<string>(
     'Meow! Say hi or hold my Brain!'
   );
+  const [traceCategory, setTraceCategory] = useState<TraceCategory>('abc');
+  const [letterIndex, setLetterIndex] = useState(0);
+  const [shapeIndex, setShapeIndex] = useState(0);
+  const [clearSignal, setClearSignal] = useState(0);
 
   const voiceStateRef = useRef<VoiceCoordinatorState>(voiceState);
   voiceStateRef.current = voiceState;
@@ -216,6 +231,11 @@ export default function App() {
         nowMs: Date.now(),
       });
       if (effects.watchdogRecovered || next.phase !== cur.phase) {
+        if (cur.phase === 'brain_holding' && effects.watchdogRecovered) {
+          activeBrainHoldRef.current = false;
+          brainRecorderRef.current?.cancel();
+          brainRecorderRef.current = null;
+        }
         voiceStateRef.current = next;
         setVoiceState(next);
         applyCoordinatorEffects(effects, next);
@@ -461,6 +481,77 @@ export default function App() {
     [triggerBounce, unlockAndAutoArmEcho]
   );
 
+  const handleSelectCategory = useCallback(
+    (cat: TraceCategory) => {
+      unlockAndAutoArmEcho();
+      soundEngine.playPop();
+      setTraceCategory(cat);
+      setClearSignal((n) => n + 1);
+    },
+    [unlockAndAutoArmEcho]
+  );
+
+  const handleStepTrace = useCallback(
+    (dir: 1 | -1) => {
+      unlockAndAutoArmEcho();
+      soundEngine.playPop();
+      if (traceCategory === 'abc') {
+        setLetterIndex((prev) =>
+          getNextTraceIndex(prev, TRACE_LETTERS.length, dir)
+        );
+      } else {
+        setShapeIndex((prev) =>
+          getNextTraceIndex(prev, TRACE_SHAPES.length, dir)
+        );
+      }
+      setClearSignal((n) => n + 1);
+    },
+    [traceCategory, unlockAndAutoArmEcho]
+  );
+
+  const handleClearTrace = useCallback(() => {
+    unlockAndAutoArmEcho();
+    soundEngine.playPop();
+    setClearSignal((n) => n + 1);
+  }, [unlockAndAutoArmEcho]);
+
+  const handleTraceComplete = useCallback(
+    (item: TraceItem) => {
+      const cur = saveStateRef.current;
+      const nextLetters =
+        item.category === 'abc' && !cur.completedLetters.includes(item.id)
+          ? [...cur.completedLetters, item.id]
+          : cur.completedLetters;
+      const nextShapes =
+        item.category === 'shapes' && !cur.completedShapes.includes(item.id)
+          ? [...cur.completedShapes, item.id]
+          : cur.completedShapes;
+      const updated = updateSaveState({
+        stars: cur.stars + 1,
+        completedLetters: nextLetters,
+        completedShapes: nextShapes,
+      });
+      setSaveState(updated);
+      soundEngine.playChime();
+      triggerBounce();
+      setSpeechBubble(`Yay, Ev! You traced ${item.label}!`);
+    },
+    [triggerBounce]
+  );
+
+  const handleTraceClose = useCallback(() => {
+    soundEngine.playSoftNudge();
+    setSpeechBubble('So close! Try a little more!');
+  }, []);
+
+  const items = traceCategory === 'abc' ? TRACE_LETTERS : TRACE_SHAPES;
+  const currentIndex = traceCategory === 'abc' ? letterIndex : shapeIndex;
+  const activeItem = items[currentIndex] ?? items[0];
+  const isCurrentCompleted =
+    traceCategory === 'abc'
+      ? saveState.completedLetters.includes(activeItem.id)
+      : saveState.completedShapes.includes(activeItem.id);
+
   const selectedColor = getPaletteColorById(saveState.selectedColorId);
   const { phase, echoEnabled } = voiceState;
   const isBrainHolding = phase === 'brain_holding';
@@ -656,51 +747,108 @@ export default function App() {
           </div>
         </section>
 
-        {/* Center Canvas Slot Ready for Stage 2 */}
+        {/* Interactive Tracing Canvas Panel */}
         <section
           aria-label="Tracing board"
-          className="flex flex-col min-h-0 rounded-[2rem] bg-white/90 p-3 sm:p-4 shadow-sm ring-2 ring-sky-200/80"
+          className="flex flex-col min-h-0 rounded-[2rem] bg-white/90 p-2.5 sm:p-4 shadow-sm ring-2 ring-sky-200/80"
         >
-          <div
-            className="relative flex-1 min-h-0 flex flex-col items-center justify-center rounded-[1.5rem] border-4 border-dashed transition-colors duration-300 overflow-hidden"
-            style={{
-              borderColor: `${selectedColor.hex}88`,
-              backgroundColor: selectedColor.softBg,
-            }}
-          >
-            <div className="absolute top-3 left-3 flex items-center gap-1.5 rounded-full bg-white/90 px-3 py-1 text-xs sm:text-sm font-display font-semibold text-slate-600 shadow-xs">
-              <Sparkles
-                className="h-4 w-4"
-                style={{ color: selectedColor.hex }}
-                aria-hidden="true"
-              />
-              <span>Stage 2 Trace Canvas</span>
+          {/* Chunky Toddler Tracing Toolbar */}
+          <div className="shrink-0 flex items-center justify-between gap-2 pb-2 sm:pb-2.5 flex-wrap">
+            {/* Mode Pills */}
+            <div
+              role="group"
+              aria-label="Tracing mode"
+              className="flex items-center gap-1.5"
+            >
+              <button
+                type="button"
+                aria-pressed={traceCategory === 'abc'}
+                onClick={() => handleSelectCategory('abc')}
+                className={`min-h-[44px] sm:min-h-[48px] rounded-full px-3.5 sm:px-4 font-display text-sm sm:text-base font-bold transition-all active:scale-95 cursor-pointer ${
+                  traceCategory === 'abc'
+                    ? 'bg-sky-500 text-white shadow-sm ring-2 ring-sky-300'
+                    : 'bg-sky-50 text-sky-800 ring-2 ring-sky-200/80 hover:bg-sky-100'
+                }`}
+              >
+                ABC
+              </button>
+              <button
+                type="button"
+                aria-pressed={traceCategory === 'shapes'}
+                onClick={() => handleSelectCategory('shapes')}
+                className={`min-h-[44px] sm:min-h-[48px] rounded-full px-3.5 sm:px-4 font-display text-sm sm:text-base font-bold transition-all active:scale-95 cursor-pointer ${
+                  traceCategory === 'shapes'
+                    ? 'bg-pink-500 text-white shadow-sm ring-2 ring-pink-300'
+                    : 'bg-pink-50 text-pink-800 ring-2 ring-pink-200/80 hover:bg-pink-100'
+                }`}
+              >
+                Shapes
+              </button>
             </div>
 
-            {/* Clean dotted trace preview */}
-            <svg
-              viewBox="0 0 240 200"
-              className="h-40 w-48 sm:h-52 sm:w-64 md:h-60 md:w-72 opacity-85"
-              aria-hidden="true"
+            {/* Prev / Active Item Badge / Next */}
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              <button
+                type="button"
+                aria-label="Previous item"
+                onClick={() => handleStepTrace(-1)}
+                className="flex h-[44px] w-[44px] sm:h-[48px] sm:w-[48px] items-center justify-center rounded-full bg-amber-100 text-amber-900 shadow-xs ring-2 ring-amber-300/80 transition-transform active:scale-95 cursor-pointer"
+              >
+                <ChevronLeft className="h-6 w-6 stroke-[2.8]" aria-hidden="true" />
+              </button>
+
+              <div
+                className="flex min-h-[44px] sm:min-h-[48px] min-w-[74px] sm:min-w-[88px] items-center justify-center gap-1.5 rounded-full bg-white px-3.5 font-display text-lg sm:text-xl font-bold text-slate-800 shadow-xs ring-2"
+                style={{ borderColor: selectedColor.hex, color: selectedColor.ringHex }}
+                aria-live="polite"
+              >
+                <span>{activeItem.label}</span>
+                {isCurrentCompleted && (
+                  <span
+                    className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-amber-400 text-amber-950"
+                    aria-label="Completed"
+                  >
+                    <Check className="h-3.5 w-3.5 stroke-[3.2]" aria-hidden="true" />
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                aria-label="Next item"
+                onClick={() => handleStepTrace(1)}
+                className="flex h-[44px] w-[44px] sm:h-[48px] sm:w-[48px] items-center justify-center rounded-full bg-amber-100 text-amber-900 shadow-xs ring-2 ring-amber-300/80 transition-transform active:scale-95 cursor-pointer"
+              >
+                <ChevronRight className="h-6 w-6 stroke-[2.8]" aria-hidden="true" />
+              </button>
+            </div>
+
+            {/* Clear / Eraser Button */}
+            <button
+              type="button"
+              aria-label="Clear drawing"
+              onClick={handleClearTrace}
+              className="flex h-[44px] w-[44px] sm:h-[48px] sm:w-[48px] items-center justify-center rounded-full bg-rose-50 text-rose-700 shadow-xs ring-2 ring-rose-200 transition-transform active:scale-95 cursor-pointer"
             >
-              <path
-                d="M 55 165 L 120 35 L 185 165 M 78 122 L 162 122"
-                fill="none"
-                stroke={selectedColor.hex}
-                strokeWidth="14"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeDasharray="2 22"
-              />
-              <circle cx="120" cy="35" r="10" fill={selectedColor.hex} />
-            </svg>
+              <Eraser className="h-5 w-5 sm:h-6 sm:w-6" aria-hidden="true" />
+            </button>
           </div>
+
+          <TraceCanvas
+            item={activeItem}
+            strokeColor={selectedColor.hex}
+            softBg={selectedColor.softBg}
+            clearSignal={clearSignal}
+            onInteract={unlockAndAutoArmEcho}
+            onComplete={handleTraceComplete}
+            onClose={handleTraceClose}
+          />
 
           {/* Interactive Color Swatch Tray */}
           <div
             role="radiogroup"
             aria-label="Pick a crayon color"
-            className="shrink-0 pt-3 flex items-center justify-center gap-2 sm:gap-3 flex-wrap"
+            className="shrink-0 pt-2.5 flex items-center justify-center gap-2 sm:gap-3 flex-wrap"
           >
             {PALETTE_COLORS.map((color) => {
               const selected = color.id === selectedColor.id;
@@ -712,7 +860,7 @@ export default function App() {
                   aria-checked={selected}
                   aria-label={color.name}
                   onClick={() => handleSelectColor(color.id)}
-                  className={`h-12 w-12 sm:h-14 sm:w-14 rounded-full transition-transform cursor-pointer ${
+                  className={`h-11 w-11 sm:h-13 sm:w-13 rounded-full transition-transform cursor-pointer ${
                     selected
                       ? 'scale-110 ring-4 ring-offset-2'
                       : 'hover:scale-105 active:scale-95 ring-2 ring-white shadow-sm'
