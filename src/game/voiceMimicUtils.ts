@@ -430,13 +430,6 @@ export type VoiceSoftErrorCode =
   | 'heavy_noise'
   | 'capture_failed';
 
-export const BRAIN_MIN_HOLD_MS = 350;
-export const BRAIN_MAX_HOLD_MS = 8_000;
-
-export function isBrainShortTap(holdDurationMs: number): boolean {
-  return !Number.isFinite(holdDurationMs) || holdDurationMs < BRAIN_MIN_HOLD_MS;
-}
-
 export const VOICE_WATCHDOG_LIMITS_MS: Record<VoicePhase, number> = {
   idle: Number.POSITIVE_INFINITY,
   echo_listening: 10_000,
@@ -467,7 +460,6 @@ export type VoiceCoordinatorEvent =
   | { type: 'BRAIN_HOLD_START'; nowMs: number }
   | { type: 'BRAIN_HOLD_RELEASE'; hasInput: boolean; nowMs: number }
   | { type: 'BRAIN_HOLD_CANCEL'; nowMs: number }
-  | { type: 'BRAIN_ABORT'; nowMs: number; allowEchoResume?: boolean }
   | { type: 'BRAIN_REPLY_READY'; nowMs: number }
   | { type: 'BRAIN_SPEAK_END'; nowMs: number }
   | { type: 'SOFT_ERROR'; code: VoiceSoftErrorCode; nowMs: number }
@@ -723,28 +715,6 @@ export function transitionVoiceCoordinator(
       };
     }
 
-    case 'BRAIN_ABORT': {
-      if (!isBrainPhase(phase)) {
-        return { state, effects: NO_EFFECTS };
-      }
-      const allowResume = event.allowEchoResume !== false;
-      const shouldResume = allowResume && echoResumeAfterBrain && echoEnabled;
-      return {
-        state: {
-          ...state,
-          phase: shouldResume ? 'echo_listening' : 'idle',
-          phaseEnteredAtMs: event.nowMs,
-          errorCode: null,
-        },
-        effects: {
-          stopEcho: false,
-          startEcho: shouldResume,
-          stopBrainPlayback: phase === 'brain_speaking',
-          watchdogRecovered: false,
-        },
-      };
-    }
-
     case 'BRAIN_REPLY_READY': {
       if (phase !== 'brain_thinking') {
         return { state, effects: NO_EFFECTS };
@@ -832,38 +802,25 @@ export function transitionVoiceCoordinator(
       }
 
       if (phase === 'brain_holding') {
-        const shouldResume = echoResumeAfterBrain && echoEnabled;
         return {
           state: {
             ...state,
-            phase: shouldResume ? 'echo_listening' : 'idle',
+            phase: 'brain_thinking',
             phaseEnteredAtMs: event.nowMs,
-            errorCode: null,
           },
-          effects: {
-            stopEcho: false,
-            startEcho: shouldResume,
-            stopBrainPlayback: false,
-            watchdogRecovered: true,
-          },
+          effects: { ...NO_EFFECTS, watchdogRecovered: true },
         };
       }
 
       if (phase === 'brain_thinking') {
-        const shouldResume = echoResumeAfterBrain && echoEnabled;
         return {
           state: {
             ...state,
-            phase: shouldResume ? 'echo_listening' : 'idle',
+            phase: 'soft_error',
             phaseEnteredAtMs: event.nowMs,
-            errorCode: null,
+            errorCode: 'timeout',
           },
-          effects: {
-            stopEcho: false,
-            startEcho: shouldResume,
-            stopBrainPlayback: false,
-            watchdogRecovered: true,
-          },
+          effects: { ...NO_EFFECTS, watchdogRecovered: true },
         };
       }
 

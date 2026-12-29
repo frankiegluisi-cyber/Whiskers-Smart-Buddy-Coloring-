@@ -4,11 +4,6 @@ import type { NextFunction, Request, Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
-import {
-  ensurePlayableWavBuffer,
-  LruCache,
-  normalizeTtsCacheKey,
-} from './src/game/wavUtils';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -16,142 +11,65 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL?.trim() || 'gemini-helium';
-const TTS_MODEL =
-  process.env.GEMINI_TTS_MODEL?.trim() || 'gemini-3.8-flash-lite-tts';
-const REQUEST_TIMEOUT_MS = 8_000;
+const BRAIN_MODEL = 'gemini-3.5-flash-lite';
+const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 
 const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
 
-let ai: GoogleGenAI | null = null;
-let audioAi: GoogleGenAI | null = null;
-
-if (apiKey.length > 0) {
-  try {
-    ai = new GoogleGenAI({
+const ai = apiKey
+  ? new GoogleGenAI({
       apiKey,
       httpOptions: {
-        timeout: REQUEST_TIMEOUT_MS,
+        timeout: 8000,
       },
-    });
-    audioAi = new GoogleGenAI({
+    })
+  : null;
+
+const audioAi = apiKey
+  ? new GoogleGenAI({
       apiKey,
       httpOptions: {
         apiVersion: 'v1beta',
-        timeout: REQUEST_TIMEOUT_MS,
+        timeout: 8000,
       },
-    });
-  } catch (err: unknown) {
-    console.warn(
-      '[Whiskers] Failed to initialize Gemini SDK, falling back to Offline Mode:',
-      err instanceof Error ? err.message : String(err)
-    );
-    ai = null;
-    audioAi = null;
-  }
-}
-
-interface CurrentItemContext {
-  label: string;
-  type: 'letter' | 'shape';
-}
-
-const SUPPORTED_AUDIO_MIMES = new Set([
-  'audio/webm',
-  'audio/m4a',
-  'audio/ogg',
-  'audio/wav',
-  'audio/mp3',
-  'audio/mpeg',
-  'audio/aac',
-  'audio/opus',
-  'audio/flac',
-]);
-
-function normalizeAudioMimeType(raw: unknown): string {
-  if (typeof raw !== 'string') return 'audio/webm';
-  const base = raw.split(';')[0].trim().toLowerCase();
-  if (base === 'audio/mp4' || base === 'audio/x-m4a') {
-    return 'audio/m4a';
-  }
-  if (SUPPORTED_AUDIO_MIMES.has(base)) {
-    return base;
-  }
-  return 'audio/webm';
-}
-
-function sanitizeCurrentItem(raw: unknown): CurrentItemContext | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const candidate = raw as { label?: unknown; type?: unknown };
-  const label =
-    typeof candidate.label === 'string'
-      ? candidate.label.trim().slice(0, 32)
-      : '';
-  const type = candidate.type;
-  if (!label || (type !== 'letter' && type !== 'shape')) {
-    return null;
-  }
-  return { label, type };
-}
+    })
+  : null;
 
 const WHISKERS_SYSTEM_PROMPT = [
-  'You are Whiskers, a warm, playful, encouraging cartoon cat talking to a 4-year-old toddler who is tracing letters and shapes.',
-  'Reply in 1 to 2 very short, simple, joyful sentences (max 25 words total).',
-  'Use easy toddler-friendly words. No markdown, no emojis, no bullet points, and no scary or complex topics.',
-  'If the child asks about what they are tracing, or pauses or giggles, gently tie your reply back to the current letter or shape (for example: "That is the letter B, like a bouncy blue ball!").',
+  'You are Whiskers, a gentle, joyful cartoon cat buddy playing a drawing and letter-tracing game with a toddler named Ev.',
+  'Reply in 1 to 2 very short, simple, warm sentences (under 22 words total).',
+  'Use easy toddler-friendly words. Be encouraging, playful, and kind.',
+  'Never use emojis, markdown, bullet points, or scary or adult topics.',
 ].join(' ');
 
-const GENERAL_FALLBACK_REPLIES = [
+const FALLBACK_REPLIES = [
   'Meow! I love drawing with you. Let us pick a bright color!',
   'Purr-fect! Can you trace a big happy line with me?',
-  'Mrrrow! You are doing a super job, friend!',
+  'Mrrrow! You are doing a super job, Ev!',
   'Meow! That sounds fun. Which color is your favorite today?',
 ];
 
-function pickFallbackReply(currentItem: CurrentItemContext | null): string {
-  const pool = [...GENERAL_FALLBACK_REPLIES];
-  if (currentItem) {
-    pool.push(
-      `Meow! Look at that awesome ${currentItem.type} ${currentItem.label}. Can you trace it with me?`,
-      `Purr-fect! Let us draw the ${currentItem.type} ${currentItem.label} together!`
-    );
-  }
-  return pool[Math.floor(Math.random() * pool.length)];
+function pickFallbackReply(): string {
+  return FALLBACK_REPLIES[Math.floor(Math.random() * FALLBACK_REPLIES.length)];
 }
 
-function sanitizeToddlerReply(
-  rawText: string,
-  currentItem: CurrentItemContext | null
-): string {
+function sanitizeToddlerReply(rawText: string): string {
   const cleaned = rawText
-    .replace(/[*_`#>~]/g, '')
-    .replace(/\p{Extended_Pictographic}|\uFE0F/gu, '')
+    .replace(/[*_`#>]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!cleaned) return pickFallbackReply(currentItem);
-
+  if (!cleaned) return pickFallbackReply();
   const sentences = cleaned
     .split(/(?<=[.!?])\s+/)
     .map((s) => s.trim())
     .filter(Boolean);
-  let text = sentences.slice(0, 2).join(' ');
-
-  const words = text.split(/\s+/).filter(Boolean);
-  if (words.length > 25) {
-    text = words.slice(0, 25).join(' ').replace(/[,;:\s]+$/, '');
-    if (!/[.!?]$/.test(text)) {
-      text += '!';
-    }
-  }
-
-  return text.slice(0, 180) || pickFallbackReply(currentItem);
+  const two = sentences.slice(0, 2).join(' ');
+  return two.slice(0, 180) || pickFallbackReply();
 }
 
 let ttsCooldownUntil = 0;
-const ttsCache = new LruCache<
-  string,
-  { audioBase64: string; mimeType: 'audio/wav' }
->(50);
+const ttsCache = new Map<string, { audioBase64: string; mimeType: string }>();
+const MAX_TTS_CACHE = 40;
 
 function isRateLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -161,49 +79,6 @@ function isRateLimitError(err: unknown): boolean {
     msg.toLowerCase().includes('rate limit') ||
     msg.toLowerCase().includes('quota')
   );
-}
-
-function isTimeoutOrAbortError(err: unknown): boolean {
-  if (!err) return false;
-  if (err instanceof Error) {
-    const name = err.name.toLowerCase();
-    const msg = err.message.toLowerCase();
-    if (
-      name === 'aborterror' ||
-      name === 'requesttimeouterror' ||
-      msg.includes('timeout') ||
-      msg.includes('timed out') ||
-      msg.includes('abort')
-    ) {
-      return true;
-    }
-  }
-  return String(err).toLowerCase().includes('timeout');
-}
-
-async function runWithTimeout<T>(
-  timeoutMs: number,
-  fn: (signal: AbortSignal) => Promise<T>
-): Promise<T> {
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | null = null;
-
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      const timeoutErr = new Error(`Request timed out after ${timeoutMs}ms`);
-      timeoutErr.name = 'AbortError';
-      controller.abort(timeoutErr);
-      reject(timeoutErr);
-    }, timeoutMs);
-  });
-
-  try {
-    return await Promise.race([fn(controller.signal), timeoutPromise]);
-  } finally {
-    if (timer !== null) {
-      clearTimeout(timer);
-    }
-  }
 }
 
 function isAllowedCorsOrigin(
@@ -238,8 +113,6 @@ async function startServer() {
 
   const allowedOrigins = new Set<string>([
     'http://localhost:3000',
-    'http://localhost:3001',
-    `http://localhost:${PORT}`,
     'http://localhost:5173',
     'http://localhost:8080',
   ]);
@@ -271,7 +144,7 @@ async function startServer() {
       ok: true,
       app: 'whiskers-talk-and-trace',
       aiConfigured: Boolean(ai),
-      textModel: TEXT_MODEL,
+      model: BRAIN_MODEL,
       ttsModel: TTS_MODEL,
     });
   });
@@ -281,7 +154,6 @@ async function startServer() {
     const body = (req.body ?? {}) as {
       audioBase64?: unknown;
       mimeType?: unknown;
-      currentItem?: unknown;
       transcript?: unknown;
     };
 
@@ -291,28 +163,25 @@ async function startServer() {
         : '';
     const audioBase64 =
       typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
-    const mimeType = normalizeAudioMimeType(body.mimeType);
-    const currentItem = sanitizeCurrentItem(body.currentItem);
+    const mimeType =
+      typeof body.mimeType === 'string' && body.mimeType.startsWith('audio/')
+        ? body.mimeType.split(';')[0].trim()
+        : 'audio/webm';
 
     if (!ai) {
-      res.json({
+      res.status(503).json({
         ok: false,
-        fallback: true,
         offline: true,
         reason: 'missing_api_key',
-        replyText: pickFallbackReply(currentItem),
+        replyText: pickFallbackReply(),
       });
       return;
     }
 
     try {
-      const contextLine = currentItem
-        ? `The child is currently tracing the ${currentItem.type} "${currentItem.label}". If they ask about it, giggle, or pause, gently tie your short reply to "${currentItem.label}".`
-        : 'The child is tracing letters and shapes with Whiskers.';
-
-      const promptText = transcript
-        ? `${contextLine} The child said: "${transcript}". Reply warmly as Whiskers the cat.`
-        : `${contextLine} Listen to the child and reply warmly as Whiskers the cat.`;
+      const promptHint = transcript
+        ? `Ev said: "${transcript}". Reply warmly as Whiskers the cat.`
+        : 'Listen to Ev and reply warmly as Whiskers the cat.';
 
       const input =
         audioBase64.length > 0
@@ -324,58 +193,40 @@ async function startServer() {
               },
               {
                 type: 'text' as const,
-                text: promptText,
+                text: promptHint,
               },
             ]
-          : promptText;
+          : promptHint;
 
-      const geminiClient = ai;
-      const interaction = await runWithTimeout(
-        REQUEST_TIMEOUT_MS,
-        (signal) =>
-          geminiClient.interactions.create(
-            {
-              model: TEXT_MODEL,
-              system_instruction: WHISKERS_SYSTEM_PROMPT,
-              input,
-              store: false,
-              generation_config: {
-                thinking_level: 'minimal',
-                max_output_tokens: 100,
-                temperature: 0.85,
-              },
-            },
-            { signal, timeout_ms: REQUEST_TIMEOUT_MS }
-          )
-      );
+      const interaction = await ai.interactions.create({
+        model: BRAIN_MODEL,
+        system_instruction: WHISKERS_SYSTEM_PROMPT,
+        input,
+        store: false,
+        generation_config: {
+          thinking_level: 'minimal',
+          max_output_tokens: 110,
+          temperature: 0.85,
+        },
+      });
 
-      const replyText = sanitizeToddlerReply(
-        interaction.output_text ?? '',
-        currentItem
-      );
+      const replyText = sanitizeToddlerReply(interaction.output_text ?? '');
       res.json({
         ok: true,
-        fallback: false,
         offline: false,
         replyText,
-        model: TEXT_MODEL,
+        model: BRAIN_MODEL,
         latencyMs: Date.now() - startedAt,
       });
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : 'Unable to reach Gemini right now.';
       console.warn('[api/brain/ask] fallback:', message);
-      const reason = isTimeoutOrAbortError(err)
-        ? 'timeout'
-        : isRateLimitError(err)
-          ? 'rate_limited'
-          : 'ai_error';
-      res.json({
+      res.status(isRateLimitError(err) ? 429 : 502).json({
         ok: false,
-        fallback: true,
         offline: true,
-        reason,
-        replyText: pickFallbackReply(currentItem),
+        reason: isRateLimitError(err) ? 'rate_limited' : 'ai_error',
+        replyText: pickFallbackReply(),
       });
     }
   });
@@ -388,13 +239,6 @@ async function startServer() {
 
     if (!text) {
       res.status(400).json({ error: 'Missing text for speech.' });
-      return;
-    }
-
-    const cacheKey = normalizeTtsCacheKey(text);
-    const cached = ttsCache.get(cacheKey);
-    if (cached) {
-      res.json({ ...cached, cached: true });
       return;
     }
 
@@ -414,57 +258,57 @@ async function startServer() {
       return;
     }
 
+    const cached = ttsCache.get(text);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
     try {
-      const ttsClient = audioAi;
-      const interaction = await runWithTimeout(
-        REQUEST_TIMEOUT_MS,
-        (signal) =>
-          ttsClient.interactions.create(
-            {
-              model: TTS_MODEL,
-              input: [
-                {
-                  type: 'user_input',
-                  content: [
-                    {
-                      type: 'text',
-                      text,
-                      annotations: [
-                        {
-                          type: 'speech_metadata',
-                          style:
-                            'Warm, cheerful, playful little cartoon cat speaking gently and clearly to a toddler',
-                        },
-                      ],
-                    },
-                  ],
-                },
-              ],
-              response_format: { type: 'audio' },
-              generation_config: {
-                speech_config: [
+      const interaction = await audioAi.interactions.create({
+        model: TTS_MODEL,
+        input: [
+          {
+            type: 'user_input',
+            content: [
+              {
+                type: 'text',
+                text,
+                annotations: [
                   {
-                    language: 'en-US',
-                    voice: 'Kore',
+                    type: 'speech_metadata',
+                    style:
+                      'Warm, cheerful, playful little cartoon cat speaking gently and clearly to a toddler',
                   },
                 ],
               },
-              store: false,
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'en-US',
+              voice: 'Kore',
             },
-            { signal, timeout_ms: REQUEST_TIMEOUT_MS }
-          )
-      );
+          ],
+        },
+        store: false,
+      });
 
       const audio = interaction.output_audio;
       if (audio?.data) {
-        const rawBytes = new Uint8Array(Buffer.from(audio.data, 'base64'));
-        const wavBytes = ensurePlayableWavBuffer(rawBytes, audio.mime_type);
         const payload = {
-          audioBase64: Buffer.from(wavBytes).toString('base64'),
-          mimeType: 'audio/wav' as const,
+          audioBase64: audio.data,
+          mimeType: audio.mime_type || 'audio/wav',
         };
-        ttsCache.set(cacheKey, payload);
-        res.json({ ...payload, cached: false });
+        if (ttsCache.size >= MAX_TTS_CACHE) {
+          const oldest = ttsCache.keys().next().value;
+          if (oldest) ttsCache.delete(oldest);
+        }
+        ttsCache.set(text, payload);
+        res.json(payload);
         return;
       }
     } catch (err: unknown) {
@@ -475,11 +319,6 @@ async function startServer() {
         '[api/brain/tts] fallback:',
         err instanceof Error ? err.message : String(err)
       );
-      res.json({
-        fallback: 'browser_speech',
-        reason: isTimeoutOrAbortError(err) ? 'timeout' : 'tts_unavailable',
-      });
-      return;
     }
 
     res.json({
@@ -505,17 +344,8 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `[Whiskers] Server listening on http://localhost:${PORT}`
+      `Whiskers Talk & Trace server listening on http://localhost:${PORT}`
     );
-    if (ai) {
-      console.log(
-        `[Whiskers] Live Gemini Mode active (textModel=${TEXT_MODEL}, ttsModel=${TTS_MODEL})`
-      );
-    } else {
-      console.log(
-        '[Whiskers] Offline Fallback Mode active (GEMINI_API_KEY not configured)'
-      );
-    }
   });
 }
 

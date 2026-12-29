@@ -1,37 +1,44 @@
 import { soundEngine } from './audio';
 import { pcmStreamPlayer } from './pcmStreamPlayer';
-import {
-  BRAIN_MAX_HOLD_MS,
-  BRAIN_MIN_HOLD_MS,
-  isBrainShortTap,
-} from './voiceMimicUtils';
-
-export interface CurrentTraceContext {
-  label: string;
-  type: 'letter' | 'shape';
-}
 
 export interface BrainCaptureResult {
   audioBase64?: string;
   mimeType?: string;
+  transcript?: string;
   durationMs: number;
   hasInput: boolean;
-  tooShort?: boolean;
 }
 
 export interface BrainAskResponse {
   ok: boolean;
   replyText: string;
-  fallback: boolean;
   offline: boolean;
   reason?: string;
 }
 
-export type BrainRecorderErrorCode =
-  | 'permission_denied'
-  | 'no_microphone'
-  | 'unsupported'
-  | 'capture_failed';
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
 
 const OFFLINE_REPLIES = [
   'Meow! I love drawing with you. Pick a bright color!',
@@ -40,14 +47,8 @@ const OFFLINE_REPLIES = [
   'Mrrrow! You are doing a super job, friend!',
 ];
 
-export function pickOfflineReply(currentItem?: CurrentTraceContext): string {
-  const pool = [...OFFLINE_REPLIES];
-  if (currentItem?.label) {
-    pool.push(
-      `Meow! That is the ${currentItem.type} ${currentItem.label}. Let us trace it together!`
-    );
-  }
-  return pool[Math.floor(Math.random() * pool.length)];
+function pickOfflineReply(): string {
+  return OFFLINE_REPLIES[Math.floor(Math.random() * OFFLINE_REPLIES.length)];
 }
 
 function blobToBase64(blob: Blob): Promise<string> {
@@ -63,26 +64,13 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
-function stopStreamTracks(stream: MediaStream | null): void {
-  if (!stream) return;
-  for (const track of stream.getTracks()) {
-    try {
-      track.stop();
-    } catch {
-      // Ignore already-stopped track
-    }
-  }
-}
-
-export function pickSupportedRecorderMime(): string | undefined {
+function pickSupportedRecorderMime(): string | undefined {
   if (typeof MediaRecorder === 'undefined') return undefined;
-  if (typeof MediaRecorder.isTypeSupported !== 'function') return undefined;
   const candidates = [
     'audio/webm;codecs=opus',
     'audio/webm',
     'audio/mp4',
     'audio/ogg;codecs=opus',
-    'audio/ogg',
   ];
   for (const mime of candidates) {
     if (MediaRecorder.isTypeSupported(mime)) {
@@ -92,39 +80,22 @@ export function pickSupportedRecorderMime(): string | undefined {
   return undefined;
 }
 
-export interface HoldToTalkStartOptions {
-  maxDurationMs?: number;
-  onMaxDuration?: () => void;
-}
-
 export class HoldToTalkRecorder {
   private stream: MediaStream | null = null;
   private recorder: MediaRecorder | null = null;
   private chunks: Blob[] = [];
+  private recognition: SpeechRecognitionLike | null = null;
+  private transcript = '';
   private startedAt = 0;
   private active = false;
-  private runToken = 0;
-  private maxDurationTimer: number | null = null;
-  public lastErrorCode: BrainRecorderErrorCode | null = null;
 
-  private clearMaxDurationTimer(): void {
-    if (this.maxDurationTimer !== null) {
-      window.clearTimeout(this.maxDurationTimer);
-      this.maxDurationTimer = null;
-    }
-  }
-
-  public async start(options: HoldToTalkStartOptions = {}): Promise<boolean> {
+  public async start(): Promise<boolean> {
     this.cancel();
-    const myToken = this.runToken;
-    this.lastErrorCode = null;
-
     if (
       typeof window === 'undefined' ||
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices?.getUserMedia
     ) {
-      this.lastErrorCode = 'unsupported';
       return false;
     }
 
@@ -136,15 +107,9 @@ export class HoldToTalkRecorder {
           autoGainControl: true,
         },
       });
-
-      // Guard against cancel() / React StrictMode unmount while getUserMedia was pending
-      if (myToken !== this.runToken) {
-        stopStreamTracks(stream);
-        return false;
-      }
-
       this.stream = stream;
       this.chunks = [];
+      this.transcript = '';
       this.startedAt = Date.now();
       this.active = true;
 
@@ -160,56 +125,71 @@ export class HoldToTalkRecorder {
         };
         rec.start(150);
         this.recorder = rec;
-      } else {
-        this.cancel();
-        this.lastErrorCode = 'unsupported';
-        return false;
       }
 
-      const maxMs = Math.max(
-        BRAIN_MIN_HOLD_MS + 250,
-        options.maxDurationMs ?? BRAIN_MAX_HOLD_MS
-      );
-      if (options.onMaxDuration) {
-        this.maxDurationTimer = window.setTimeout(() => {
-          if (myToken === this.runToken && this.active) {
-            options.onMaxDuration?.();
+      const SpeechRecCtor =
+        (
+          window as unknown as {
+            SpeechRecognition?: new () => SpeechRecognitionLike;
+            webkitSpeechRecognition?: new () => SpeechRecognitionLike;
           }
-        }, maxMs);
+        ).SpeechRecognition ||
+        (
+          window as unknown as {
+            webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+          }
+        ).webkitSpeechRecognition;
+
+      if (SpeechRecCtor) {
+        try {
+          const rec = new SpeechRecCtor();
+          rec.continuous = true;
+          rec.interimResults = true;
+          rec.lang = 'en-US';
+          rec.onresult = (event: SpeechRecognitionEventLike) => {
+            const parts: string[] = [];
+            for (let i = 0; i < event.results.length; i++) {
+              const item = event.results[i]?.[0]?.transcript;
+              if (item) parts.push(item);
+            }
+            this.transcript = parts.join(' ').trim();
+          };
+          rec.onerror = () => {};
+          rec.start();
+          this.recognition = rec;
+        } catch {
+          // SpeechRecognition optional
+        }
       }
 
       return true;
-    } catch (err: unknown) {
-      if (myToken === this.runToken) {
-        this.cancel();
-        const name = err instanceof DOMException ? err.name : '';
-        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-          this.lastErrorCode = 'permission_denied';
-        } else if (
-          name === 'NotFoundError' ||
-          name === 'DevicesNotFoundError'
-        ) {
-          this.lastErrorCode = 'no_microphone';
-        } else {
-          this.lastErrorCode = 'capture_failed';
-        }
-      }
+    } catch {
+      this.cancel();
       return false;
     }
   }
 
   public async stop(): Promise<BrainCaptureResult> {
-    this.clearMaxDurationTimer();
     if (!this.active) {
       return { durationMs: 0, hasInput: false };
     }
     this.active = false;
     const durationMs = Math.max(0, Date.now() - this.startedAt);
-    const tooShort = isBrainShortTap(durationMs);
 
-    const rec = this.recorder;
-    this.recorder = null;
-    if (rec && rec.state !== 'inactive') {
+    if (this.recognition) {
+      try {
+        this.recognition.stop();
+      } catch {
+        // Ignore
+      }
+      this.recognition = null;
+    }
+
+    let audioBase64: string | undefined;
+    let mimeType: string | undefined;
+
+    if (this.recorder && this.recorder.state !== 'inactive') {
+      const rec = this.recorder;
       await new Promise<void>((resolve) => {
         const timer = window.setTimeout(resolve, 600);
         rec.onstop = () => {
@@ -224,55 +204,59 @@ export class HoldToTalkRecorder {
         }
       });
     }
+    this.recorder = null;
 
-    let audioBase64: string | undefined;
-    let mimeType: string | undefined;
-
-    if (!tooShort && this.chunks.length > 0) {
-      const firstType =
-        this.chunks[0]?.type ||
-        rec?.mimeType ||
-        pickSupportedRecorderMime() ||
-        'audio/webm';
+    if (this.chunks.length > 0 && durationMs >= 220) {
+      const firstType = this.chunks[0]?.type || 'audio/webm';
       const blob = new Blob(this.chunks, { type: firstType });
-      if (blob.size > 300) {
+      if (blob.size > 400) {
         try {
           audioBase64 = await blobToBase64(blob);
-          mimeType = blob.type || firstType;
+          mimeType = blob.type || 'audio/webm';
         } catch {
-          // Leave audioBase64 undefined so caller falls back gracefully
+          // Fallback to transcript only
         }
       }
     }
     this.chunks = [];
 
-    stopStreamTracks(this.stream);
-    this.stream = null;
-
-    if (tooShort) {
-      return {
-        durationMs,
-        hasInput: false,
-        tooShort: true,
-      };
+    if (this.stream) {
+      for (const track of this.stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore
+        }
+      }
+      this.stream = null;
     }
 
-    const hasInput = Boolean(audioBase64);
+    const transcript = this.transcript.trim() || undefined;
+    const hasInput = Boolean(
+      transcript || (audioBase64 && durationMs >= 260)
+    );
+
     return {
       audioBase64,
       mimeType,
+      transcript,
       durationMs,
       hasInput,
     };
   }
 
   public cancel(): void {
-    this.runToken += 1;
     this.active = false;
-    this.clearMaxDurationTimer();
+    if (this.recognition) {
+      try {
+        this.recognition.abort();
+      } catch {
+        // Ignore
+      }
+      this.recognition = null;
+    }
     if (this.recorder && this.recorder.state !== 'inactive') {
       try {
-        this.recorder.onstop = null;
         this.recorder.stop();
       } catch {
         // Ignore
@@ -280,86 +264,64 @@ export class HoldToTalkRecorder {
     }
     this.recorder = null;
     this.chunks = [];
-    stopStreamTracks(this.stream);
-    this.stream = null;
+    this.transcript = '';
+    if (this.stream) {
+      for (const track of this.stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore
+        }
+      }
+      this.stream = null;
+    }
   }
 }
 
 export async function askWhiskersBrain(payload: {
   audioBase64?: string;
   mimeType?: string;
-  currentItem?: CurrentTraceContext;
-  signal?: AbortSignal;
-  timeoutMs?: number;
+  transcript?: string;
 }): Promise<BrainAskResponse> {
   const controller = new AbortController();
-  const timeoutMs = Math.max(10, payload.timeoutMs ?? 8_500);
-  const timeout = globalThis.setTimeout(() => controller.abort(), timeoutMs);
-
-  const onExternalAbort = () => controller.abort();
-  if (payload.signal) {
-    if (payload.signal.aborted) {
-      controller.abort();
-    } else {
-      payload.signal.addEventListener('abort', onExternalAbort, { once: true });
-    }
-  }
-
+  const timeout = window.setTimeout(() => controller.abort(), 9000);
   try {
     const response = await fetch('/api/brain/ask', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        audioBase64: payload.audioBase64,
-        mimeType: payload.mimeType,
-        currentItem: payload.currentItem,
-      }),
+      body: JSON.stringify(payload),
       signal: controller.signal,
     });
     const data = (await response.json().catch(() => null)) as {
       ok?: boolean;
       replyText?: string;
-      fallback?: boolean;
       offline?: boolean;
       reason?: string;
     } | null;
 
     if (data?.replyText) {
-      const isFallback = Boolean(
-        data.fallback ?? (data.offline || !response.ok || !data.ok)
-      );
       return {
-        ok: Boolean(data.ok && response.ok && !isFallback),
+        ok: Boolean(data.ok && response.ok),
         replyText: data.replyText,
-        fallback: isFallback,
-        offline: Boolean(data.offline ?? isFallback),
+        offline: Boolean(data.offline || !response.ok),
         reason: data.reason,
       };
     }
     return {
       ok: false,
-      replyText: pickOfflineReply(payload.currentItem),
-      fallback: true,
+      replyText: pickOfflineReply(),
       offline: true,
       reason: 'empty_response',
     };
-  } catch (err: unknown) {
-    const isAbort =
-      err instanceof Error &&
-      (err.name === 'AbortError' ||
-        err.message.toLowerCase().includes('abort'));
+  } catch {
     return {
       ok: false,
-      replyText: pickOfflineReply(payload.currentItem),
-      fallback: true,
+      replyText: pickOfflineReply(),
       offline: true,
-      reason: isAbort ? 'timeout_or_aborted' : 'network_offline',
+      reason: 'network_offline',
     };
   } finally {
-    globalThis.clearTimeout(timeout);
-    if (payload.signal) {
-      payload.signal.removeEventListener('abort', onExternalAbort);
-    }
+    window.clearTimeout(timeout);
   }
 }
 
@@ -409,10 +371,10 @@ export async function speakWhiskersReply(
     return;
   }
 
-  // Tier 1: Server TTS (/api/brain/tts) routed through Web Audio AnalyserNode for real-time lip-sync
+  // 1. Try Gemini TTS endpoint first
   try {
     const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 6500);
+    const timeout = window.setTimeout(() => controller.abort(), 5000);
     const ttsRes = await fetch('/api/brain/tts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -446,28 +408,20 @@ export async function speakWhiskersReply(
       }
     }
   } catch {
-    // Fall through cleanly to browser speechSynthesis
+    // Fall through cleanly to Web Speech API
   }
 
   if (myToken !== activeSpeechToken) return;
 
-  // Tier 2: Browser speechSynthesis fallback (playful ~1.25 pitch) with single-fire start & watchdog
+  // 2. Clean Web Speech API fallback with synthetic mouth animation + watchdog
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
       const utterance = new SpeechSynthesisUtterance(text);
-      utterance.pitch = 1.25;
+      utterance.pitch = 1.22;
       utterance.rate = 0.96;
       utterance.volume = 0.95;
 
-      let started = false;
       let finished = false;
-      const fireStart = () => {
-        if (started || finished || myToken !== activeSpeechToken) return;
-        started = true;
-        callbacks.onStart?.();
-        startMouth();
-      };
-
       const finish = () => {
         if (finished || myToken !== activeSpeechToken) return;
         finished = true;
@@ -494,11 +448,16 @@ export async function speakWhiskersReply(
         }, 70);
       };
 
-      utterance.onstart = fireStart;
+      utterance.onstart = () => {
+        if (myToken !== activeSpeechToken) return;
+        callbacks.onStart?.();
+        startMouth();
+      };
       utterance.onend = finish;
       utterance.onerror = finish;
 
-      fireStart();
+      callbacks.onStart?.();
+      startMouth();
       window.speechSynthesis.speak(utterance);
 
       // Watchdog in case browser speechSynthesis never fires onend
@@ -510,7 +469,7 @@ export async function speakWhiskersReply(
     }
   }
 
-  // Tier 3: Gentle chime + timed speech bubble fallback
+  // 3. Offline/headless chime + timed bubble fallback
   soundEngine.playBrainReply();
   callbacks.onStart?.();
   let step = 0;

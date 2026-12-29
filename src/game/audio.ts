@@ -1,12 +1,7 @@
 // Gentle Web Audio SFX engine for Whiskers Talk & Trace (zero external assets)
-import {
-  getSharedAudioContext,
-  unlockSharedAudioContext,
-} from './audioContext';
 
 class SoundEngine {
   private ctx: AudioContext | null = null;
-  private boundCtx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private enabled = true;
   private ducked = false;
@@ -19,36 +14,42 @@ class SoundEngine {
 
   private ensureContext(): AudioContext | null {
     if (!this.enabled || typeof window === 'undefined') return null;
-    const shared = getSharedAudioContext();
-    if (!shared) return null;
-    this.ctx = shared;
-
-    if (!this.masterGain || this.boundCtx !== shared) {
-      const gain = shared.createGain();
+    if (!this.ctx) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext;
+      if (!AudioCtx) return null;
+      try {
+        this.ctx = new AudioCtx();
+      } catch {
+        return null;
+      }
+    }
+    if (!this.masterGain && this.ctx) {
+      const gain = this.ctx.createGain();
       gain.gain.value = this.computeTargetGain();
-      if (typeof shared.createDynamicsCompressor === 'function') {
-        const comp = shared.createDynamicsCompressor();
+      if (typeof this.ctx.createDynamicsCompressor === 'function') {
+        const comp = this.ctx.createDynamicsCompressor();
         comp.threshold.value = -16;
         comp.knee.value = 18;
         comp.ratio.value = 4;
         comp.attack.value = 0.005;
         comp.release.value = 0.12;
         gain.connect(comp);
-        comp.connect(shared.destination);
+        comp.connect(this.ctx.destination);
       } else {
-        gain.connect(shared.destination);
+        gain.connect(this.ctx.destination);
       }
       this.masterGain = gain;
-      this.boundCtx = shared;
     }
-    if (shared.state === 'suspended') {
-      shared.resume().catch(() => {});
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
     }
-    return shared;
+    return this.ctx;
   }
 
   public unlock(): void {
-    void unlockSharedAudioContext();
     this.ensureContext();
   }
 
